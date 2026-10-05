@@ -613,3 +613,80 @@ def test_init_git_identity_includes_hostname(tmp_home, bare_remote, monkeypatch,
     sm.init_git_sync(f"file://{bare_remote}", tmp_home)
     email = _git(tmp_home, "config", "user.email").stdout.strip()
     assert socket.gethostname() in email
+
+
+# --- conflitti fra due macchine (change fix-sync-conflict-resolution) ---
+
+
+def _session(sid: str, status: str, issues: str = "") -> dict:
+    return {
+        "session_id": sid, "provider": "Claude", "ai_version": "test",
+        "started_at": "2026-10-05 10:00", "working_on": "test conflitti",
+        "todo": {"past": [], "present": [], "future": []}, "space": [],
+        "do_not_touch": [], "status": status, "issues": issues, "handoff": "",
+    }
+
+
+def _write(home: Path, agent: dict) -> None:
+    rm._write_session(agent, home)
+    rm._render_view(home)
+
+
+def _two_clones(tmp_path: Path, bare_remote: Path) -> tuple[Path, Path]:
+    """Clone A inizializza il remote; clone B lo clona: due 'macchine' sullo stesso remote."""
+    a = sm.init_git_sync(f"file://{bare_remote}", tmp_path / "macchina-a")
+    _write(a, _session("s1", "Active"))
+    assert sm.sync_now(a, "base")["last_error"] is None
+    b = tmp_path / "macchina-b"
+    subprocess.run(["git", "clone", "-q", f"file://{bare_remote}", str(b)], check=True)
+    sm._ensure_git_identity(b)
+    return a, b
+
+
+def _remote_file(bare_remote: Path, path: str) -> str:
+    return _git(bare_remote, "show", f"HEAD:{path}").stdout
+
+
+def _rebase_in_corso(home: Path) -> bool:
+    return (home / ".git" / "rebase-merge").exists() or (home / ".git" / "rebase-apply").exists()
+
+
+def test_sync_risolve_stessa_sessione_su_due_macchine(tmp_path, bare_remote):
+    a, b = _two_clones(tmp_path, bare_remote)
+    _write(b, _session("s1", "Killed"))
+    assert sm.sync_now(b, "pulizia")["last_error"] is None
+
+    _write(a, _session("s1", "Finished", issues="chiusa dal proprietario"))
+    status = sm.sync_now(a, "chiusura")
+
+    assert status["last_error"] is None and status["pending"] is False
+    assert not _rebase_in_corso(a)
+    assert "status: Finished" in _remote_file(bare_remote, "sessions/s1.yaml")
+    vista = _remote_file(bare_remote, "registry.md")
+    assert "<<<<<<<" not in vista and ">>>>>>>" not in vista
+    assert "Finished" in vista
+
+
+def test_sync_sessioni_diverse_sopravvivono_entrambe(tmp_path, bare_remote):
+    a, b = _two_clones(tmp_path, bare_remote)
+    _write(b, _session("sessione-b", "Active"))
+    assert sm.sync_now(b, "b")["last_error"] is None
+    _write(a, _session("sessione-a", "Active"))
+    status = sm.sync_now(a, "a")
+
+    assert status["last_error"] is None and status["pending"] is False
+    files = _git(bare_remote, "ls-tree", "-r", "--name-only", "HEAD").stdout
+    assert "sessions/sessione-a.yaml" in files and "sessions/sessione-b.yaml" in files
+    vista = _remote_file(bare_remote, "registry.md")
+    assert "sessione-a" in vista and "sessione-b" in vista
+
+
+def test_sync_conflitto_su_file_non_gestito_annulla(tmp_path, bare_remote):
+    a, b = _two_clones(tmp_path, bare_remote)
+    (b / "note.txt").write_text("versione B\n", encoding="utf-8")
+    assert sm.sync_now(b, "b")["last_error"] is None
+    (a / "note.txt").write_text("versione A\n", encoding="utf-8")
+    status = sm.sync_now(a, "a")
+
+    assert status["last_error"] and status["pending"] is True
+    assert not _rebase_in_corso(a)

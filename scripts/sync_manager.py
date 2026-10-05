@@ -672,20 +672,89 @@ def get_sync_status(home: Path | None = None) -> dict[str, Any]:
     return status
 
 
-def _resolve_conflict(home: Path) -> None:
-    """Abort del rebase e rigenerazione di registry.md dai sessions/*.yaml."""
-    _git(home, "rebase", "--abort", timeout=30)
+# Precedenza degli stati di sessione nei conflitti (design D3): vince il più alto, a parità il
+# locale. `Finished` lo scrive solo il proprietario; `Killed` può arrivare dalla pulizia di
+# un'altra macchina che vede un PID estraneo.
+_STATUS_RANK = {"Finished": 3, "Stop": 2, "Killed": 1}
+# ponytail: un passo per commit locale riapplicato; oltre questa soglia si annulla come prima.
+MAX_REBASE_STEPS = 500
+
+
+def _rebase_in_progress(home: Path) -> bool:
+    git_dir = home / ".git"
+    return (git_dir / "rebase-merge").exists() or (git_dir / "rebase-apply").exists()
+
+
+def _unmerged(home: Path) -> list[str]:
+    return _git(home, "diff", "--name-only", "--diff-filter=U", timeout=30).stdout.split()
+
+
+def _stage(home: Path, stage: int, path: str) -> str | None:
+    """Contenuto di `path` nello stage indicato (2 = remote, 3 = commit locale nel rebase)."""
+    result = _git(home, "show", f":{stage}:{path}", timeout=30)
+    return result.stdout if result.returncode == 0 else None
+
+
+def _session_rank(text: str) -> int:
+    import yaml  # dipendenza già richiesta da registry_manager
+
     try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return -1
+    return _STATUS_RANK.get(data.get("status"), 0) if isinstance(data, dict) else -1
+
+
+def _pick_stage(home: Path, path: str) -> int | None:
+    """Stage da tenere per un file in conflitto (D3–D5); None = file non gestito."""
+    remote, local = _stage(home, 2, path), _stage(home, 3, path)
+    if path == "registry.md":
+        chosen = 2  # il contenuto non conta: la vista si rigenera subito dopo (D4)
+    elif path.startswith(("wiki/", "contexts/")):
+        chosen = 3
+    elif path.startswith("sessions/") and path.endswith(".yaml"):
+        if remote is None or local is None:
+            chosen = 3 if remote is None else 2
+        else:
+            chosen = 2 if _session_rank(remote) > _session_rank(local) else 3
+    else:
+        return None
+    if (remote if chosen == 2 else local) is None:  # quel lato ha eliminato il file
+        chosen = 5 - chosen
+    return chosen
+
+
+def _resolve_conflict(home: Path) -> bool:
+    """Porta a termine il rebase in corso risolvendo i conflitti (design D1–D5).
+
+    Ritorna True se il rebase è concluso, False se è stato annullato perché un file in
+    conflitto non è gestito o i passi sono troppi: in quel caso la home resta pulita.
+    """
+    for _ in range(MAX_REBASE_STEPS):
+        if not _rebase_in_progress(home):
+            return True
+        for path in _unmerged(home):
+            stage = _pick_stage(home, path)
+            if stage is None:
+                _git(home, "rebase", "--abort", timeout=30)
+                return False
+            side = "--ours" if stage == 2 else "--theirs"
+            _git(home, "checkout", side, "--", path, check=True, timeout=30)
+            _git(home, "add", "--", path, check=True, timeout=30)
         _registry_manager()._render_view(home)
-    except Exception:
-        pass  # la vista verrà rigenerata alla prossima scrittura
+        _git(home, "add", "--", "registry.md", timeout=30)
+        cont = _git(home, "-c", "core.editor=true", "rebase", "--continue")
+        if cont.returncode != 0 and _rebase_in_progress(home) and not _unmerged(home):
+            _git(home, "rebase", "--skip")  # il passo risolto non cambia nulla: commit vuoto
+    _git(home, "rebase", "--abort", timeout=30)
+    return False
 
 
 def sync_now(home: Path | None = None, message: str = "update") -> dict[str, Any]:
     """Esegue un sync sincrono: add → commit → pull --rebase → push.
 
-    In caso di conflitto di merge abortisce il rebase, rigenera registry.md
-    e riprova (max MAX_RETRIES tentativi). Errori di rete/push non sollevano:
+    In caso di conflitto risolve il rebase (`_resolve_conflict`); se un file in
+    conflitto non è gestito annulla il rebase e riprova (max MAX_RETRIES tentativi). Errori di rete/push non sollevano:
     vengono registrati in sync-status.json e il push è rimandato al sync
     successivo. Restituisce lo stato di sync aggiornato.
     """
@@ -708,9 +777,14 @@ def sync_now(home: Path | None = None, message: str = "update") -> dict[str, Any
                 if "couldn't find remote ref" in output or "could not find remote ref" in output:
                     pass  # primo push: il branch remoto non esiste ancora
                 elif "CONFLICT" in output or "could not apply" in output:
-                    _resolve_conflict(home)
-                    last_error = f"conflitto di merge (tentativo {attempt}/{MAX_RETRIES})"
-                    continue
+                    if not _resolve_conflict(home):
+                        last_error = f"conflitto di merge non risolvibile (tentativo {attempt}/{MAX_RETRIES})"
+                        continue
+                    # vista coerente con lo stato finale del rebase, prima del push
+                    _registry_manager()._render_view(home)
+                    _git(home, "add", "--", "registry.md", check=True)
+                    if _git(home, "diff", "--cached", "--quiet", timeout=30).returncode != 0:
+                        _git(home, "commit", "-m", "auto: rigenera vista dopo il merge", check=True)
                 else:
                     _git(home, "rebase", "--abort", timeout=30)
                     raise RuntimeError(f"git pull fallito: {output.strip()}")
