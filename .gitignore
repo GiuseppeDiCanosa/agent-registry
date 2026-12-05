@@ -28,3 +28,4 @@ scripts/check-plan-gate.sh
 scripts/check-spec-links.sh
 scripts/check-target-ownership.sh
 scripts/build-spec-manifest.py
+.tessl-plugin/
