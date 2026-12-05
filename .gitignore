@@ -11,3 +11,20 @@ wiki.db
 sync-status.json
 locks/
 .DS_Store
+
+# Materiale di processo: resta in locale, non va su GitHub
+.handoff/
+.handoff-*/
+openspec/
+.claude/
+.github/
+.spec-source-manifest.json
+.spec-verify-report.md
+SPEC_SETUP.md
+.pre-commit-config.yaml
+scripts/ralph/
+scripts/verify.sh
+scripts/check-plan-gate.sh
+scripts/check-spec-links.sh
+scripts/check-target-ownership.sh
+scripts/build-spec-manifest.py
